@@ -1,0 +1,855 @@
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+import matplotlib
+matplotlib.use("TkAgg")
+from matplotlib import rcParams
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure
+from matplotlib.widgets import SpanSelector
+from matplotlib.backend_bases import MouseButton
+import numpy as np
+
+from analysis_core import (DEFAULT_SPEEDS, MODES, RESEARCH, RUN_ENCODER, SIGNALS, STATIC_ENCODER, STATUS,
+                           add_interval, check_profile, choose_model, collect, comparison_segment,
+                           default_profile, encoder_line, export, fit, number, other_signal, predict,
+                           prediction_stats, read_log, reference, segment)
+
+rcParams.update({"font.family": ["Microsoft YaHei", "DejaVu Sans"], "axes.unicode_minus": False})
+GREEN = "#137262"
+BLUE = "#376ea4"
+INK = "#243936"
+SIGNAL_LABELS = {STATUS: "STATUS（均值流）", RESEARCH: "RESEARCH（高频流）"}
+LABEL_TO_SIGNAL = {label: key for key, label in SIGNAL_LABELS.items()}
+MODE_DESCRIPTIONS = {
+    MODES[0]: "使用“批次标定 → 已有检测公式”中手动填写的公式（分车速公式优先）",
+    MODES[1]: "基于本批次全部有效区间拟合统一公式：d = b + aU + cv + eUv",
+    MODES[2]: "按不同车速分别拟合线性公式：d = b + aU",
+}
+
+
+def button(parent, label, fn, **kwargs):
+    return ttk.Button(parent, text=label, command=fn, **kwargs)
+
+
+def pair_text(pairs):
+    return "\n".join(f"{k:.17g} = {v:.17g}" for k, v in pairs)
+
+
+def parse_pairs(text, numeric=True):
+    result = {}
+    for line in text.strip().splitlines():
+        if not line.strip():
+            continue
+        k, sep, v = line.partition("=")
+        if not sep or number(k) is None or (numeric and number(v) is None):
+            raise ValueError(f"格式有误，请按“数值 = {'数值' if numeric else '公式'}”填写：{line}")
+        k = float(k)
+        if k in result:
+            raise ValueError(f"左侧数值 {k:g} 重复，请合并或删除重复行。")
+        result[k] = float(v) if numeric else v.strip()
+    return result
+
+
+class SpeedDialog(tk.Toplevel):
+    def __init__(self, app, log):
+        super().__init__(app)
+        self.app = app
+        self.log = log
+        self.title("设置文件车速")
+        self.transient(app)
+        self.resizable(False, False)
+        self.grab_set()
+
+        box = ttk.Frame(self, padding=16)
+        box.pack(fill="both", expand=True)
+        ttk.Label(box, text=f"文件：{log.path.name}", font=("Microsoft YaHei UI", 10, "bold"),
+                  foreground=INK).pack(anchor="w")
+
+        table_speed = app.profile["speeds"].get(log.gear) if (app.profile and log.gear is not None) else None
+        if log.gear is not None and table_speed is not None:
+            hint = f"已从文件名识别速度档 {log.gear:g} frq（当前档位表对应车速 {table_speed:g} km/h）。如需为该文件单独指定实测车速，请在下方修改："
+        elif log.gear is not None:
+            hint = f"已从文件名识别速度档 {log.gear:g} frq，但档位表中尚未配置该档车速。可直接填写本文件车速，或在“批次标定 → 档位与车速”中统一添加："
+        else:
+            hint = "未能从文件名识别规范速度档，请手动填写该趟实验的实际车速（km/h）："
+        ttk.Label(box, text=hint, wraplength=420, justify="left").pack(anchor="w", pady=(6, 10))
+
+        row = ttk.Frame(box)
+        row.pack(fill="x", pady=(0, 6))
+        ttk.Label(row, text="实际车速 (km/h)：").pack(side="left")
+        current = log.speed(app.profile)
+        self.speed_var = tk.StringVar(value="" if current is None else f"{current:g}")
+        entry = ttk.Entry(row, textvariable=self.speed_var, width=18)
+        entry.pack(side="left", padx=6)
+        entry.focus_set()
+        entry.select_range(0, "end")
+        entry.bind("<Return>", lambda e: self.confirm())
+        self.bind("<Escape>", lambda e: self.destroy())
+
+        ttk.Label(box, text="提示：若需批量修改某档位对应的车速，请点击顶部“批次标定 → 档位与车速”。",
+                  foreground="#5c6f6c", wraplength=420, justify="left").pack(anchor="w", pady=(2, 10))
+
+        bar = ttk.Frame(box)
+        bar.pack(fill="x")
+        if log.manual_speed is not None and log.gear is not None:
+            button(bar, "恢复按档位自动换算", self.reset_auto).pack(side="left")
+        button(bar, "确定", self.confirm).pack(side="right")
+        button(bar, "取消", self.destroy).pack(side="right", padx=(0, 8))
+
+    def confirm(self):
+        val = number(self.speed_var.get().strip())
+        if val is None or val < 0:
+            messagebox.showerror("车速输入有误", "请输入有效的非负数字车速（单位：km/h）。", parent=self)
+            return
+        self.log.manual_speed = val
+        self.app.updated()
+        self.destroy()
+
+    def reset_auto(self):
+        self.log.manual_speed = None
+        self.app.updated()
+        self.destroy()
+
+
+class Calibration(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("批次标定与参数设置")
+        self.transient(app)
+        self.geometry("680x580")
+        self.grab_set()
+        p = app.profile
+        name = ttk.Frame(self, padding=12)
+        name.pack(fill="x")
+        ttk.Label(name, text="批次名称：").pack(side="left")
+        self.name = tk.StringVar(value=p["batch"])
+        ttk.Entry(name, textvariable=self.name, width=42).pack(side="left", padx=8)
+        book = ttk.Notebook(self)
+        book.pack(fill="both", expand=True, padx=12)
+        def page(title, hint):
+            f = ttk.Frame(book, padding=12)
+            book.add(f, text=title)
+            ttk.Label(f, text=hint, wraplength=600, justify="left").pack(anchor="w", pady=(0, 8))
+            return f
+        def editor(f, initial, height):
+            e = tk.Text(f, height=height, wrap="word", font=("Consolas", 11), relief="solid", borderwidth=1)
+            e.pack(fill="both", expand=True, pady=4)
+            e.insert("1.0", initial)
+            return e
+        def put(e, value):
+            e.delete("1.0", "end")
+            e.insert("1.0", value)
+        f = page("档位与车速", "将文件名中自动解析出的速度档位（例如 50-20-25 中的 25）换算为实际车速（km/h）。每行按“档位 = 车速”填写（如 25 = 3）。默认已填入常用速度档映射表，可按本批次实测值调整；未按规范命名的文件可在主界面单独“设置车速”。")
+        self.speeds = editor(f, pair_text(p["speeds"].items()), 8)
+        button(f, "恢复默认档位车速表", lambda: put(self.speeds, pair_text(DEFAULT_SPEEDS.items()))).pack(anchor="w")
+        f = page("编码器标定", "当日志中不含独立播深报文时，按以下标定点拟合线性关系，将编码器读数换算为参考播深。每行按“编码器读数(counts) = 实测播深(mm)”填写，至少需要 2 组不同位置。")
+        self.enc = editor(f, pair_text(p["encoder_points"]), 8)
+        bar = ttk.Frame(f)
+        bar.pack(fill="x")
+        button(bar, "填入试验两点标定", lambda: put(self.enc, pair_text(RUN_ENCODER))).pack(side="left")
+        button(bar, "填入中期报告五点标定", lambda: put(self.enc, pair_text(STATIC_ENCODER))).pack(side="left", padx=6)
+        f = page("已有检测公式", "仅在导出或对比时选择“已有标定公式”时生效。只需填写等号右侧表达式：U 表示电压（mV），v 表示车速（km/h），输出结果为播深（mm）。支持 +、-、*、/、括号及 **2、**3 幂运算。")
+        ttk.Label(f, text="通用公式（适用于所有未单独指定的车速）：").pack(anchor="w")
+        self.formula = tk.StringVar(value=p["formula"])
+        ttk.Entry(f, textvariable=self.formula).pack(fill="x", pady=6)
+        ttk.Label(f, text="分车速专用公式（优先于通用公式，每行格式：车速 = 表达式，例如 4 = 0.05*U - 10）：").pack(anchor="w")
+        self.by_speed = editor(f, "\n".join(f"{k:.17g} = {v}" for k, v in p["formulas_by_speed"].items()), 5)
+        f = page("报文与时间对齐", "配置 CAN 报文 ID 及电压与参考播深的时间配对参数（JSON 格式）：\n• max_age_s：电压采样向前查找参考播深时允许的最大时间差（秒），超时记为空值\n• research_hz：高频流采样率（Hz），填 null 表示自动识别，短日志可手动填 100 / 250 / 500 / 1000")
+        self.wire = editor(f, json.dumps({k: p[k] for k in ("sensor_status_id", "servo_node", "max_age_s", "depth_frame", "research_hz")}, indent=2, ensure_ascii=False), 8)
+        ttk.Label(f, text="独立播深报文 depth_frame（无独立报文时填 null）字段：id（报文ID）、offset（起始字节，从0起）、length（1/2/4字节）、endian（little/big）、signed（true/false）、mm_per_unit（缩放比例）；可选 offset_mm、invalid_raw。", wraplength=600, justify="left").pack(anchor="w")
+        bar = ttk.Frame(self, padding=12)
+        bar.pack(fill="x")
+        button(bar, "保存并应用", self.apply).pack(side="right")
+        button(bar, "取消", self.destroy).pack(side="right", padx=8)
+
+    def apply(self):
+        p = copy.deepcopy(self.app.profile)
+        try:
+            wire = json.loads(self.wire.get("1.0", "end"))
+            for k in ("sensor_status_id", "servo_node", "max_age_s", "depth_frame", "research_hz"):
+                p[k] = wire[k]
+            p.update(batch=self.name.get().strip(), speeds=parse_pairs(self.speeds.get("1.0", "end")),
+                     encoder_points=list(parse_pairs(self.enc.get("1.0", "end")).items()),
+                     formula=self.formula.get().strip(), formulas_by_speed=parse_pairs(self.by_speed.get("1.0", "end"), False))
+            self.app.apply_profile(check_profile(p))
+        except (ValueError, TypeError, KeyError, SyntaxError, OSError) as exc:
+            messagebox.showerror("标定设置错误", str(exc), parent=self)
+            return
+        self.destroy()
+
+
+class Workbench(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("播深实验分析工具")
+        self.geometry("1190x760")
+        self.minsize(920,640)
+        self.option_add("*Font",("Microsoft YaHei UI",10))
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure("Treeview",rowheight=27)
+        style.configure("TButton",padding=(9,5))
+        self.logs = {}
+        self.folder = None
+        self.profile = None
+        self.loading = False
+        self.selectors = []
+        self.time_axes = ()
+        self.time_home = None
+        self.time_pan = None
+        self.time_key = None
+        self.active = None
+        self.samples = []
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.status = tk.StringVar(value="请先点击右上角“导入日志”，选择同一实验批次的日志文件。")
+        self.mode = tk.StringVar(value=MODES[1])
+        self.signal = tk.StringVar(value=STATUS)
+        self.signal_label = tk.StringVar(value=SIGNAL_LABELS[STATUS])
+        self.start = tk.StringVar()
+        self.end = tk.StringVar()
+        self.speed = tk.StringVar()
+        self.position = tk.StringVar()
+        self.lookup_result = tk.StringVar()
+        self.info = tk.StringVar()
+        self.model_info = tk.StringVar()
+        self.batch_label = tk.StringVar(value="未打开批次")
+        top = ttk.Frame(self, padding=(14, 10))
+        top.pack(fill="x")
+        ttk.Label(top, text="播深实验分析", font=("Microsoft YaHei UI", 17, "bold"), foreground=INK).pack(side="left")
+        ttk.Label(top, textvariable=self.batch_label).pack(side="left", padx=16)
+        ttk.Label(top, text="电压采样流：").pack(side="left")
+        selector = ttk.Combobox(top, textvariable=self.signal_label, values=list(SIGNAL_LABELS.values()),
+                                state="readonly", width=18)
+        selector.pack(side="left", padx=4)
+        selector.bind("<<ComboboxSelected>>", lambda e: self.change_signal())
+        for label, cmd in [("导出 Excel", self.export_dialog), ("批次标定", self.settings), ("导入日志", self.import_dialog)]:
+            button(top, label, cmd).pack(side="right", padx=3)
+        body = ttk.Panedwindow(self, orient="horizontal")
+        body.pack(fill="both", expand=True, padx=10)
+        side = ttk.Frame(body, padding=(0, 4, 6, 2))
+        body.add(side, weight=0)
+        ttk.Label(side, text="当前批次日志（双击可改车速）").pack(anchor="w", pady=(0, 5))
+        tree_wrap = ttk.Frame(side)
+        tree_wrap.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(tree_wrap, columns=("gear", "speed", "n"), selectmode="browse", height=12)
+        for c, title, w in [("#0", "文件", 160), ("gear", "档位", 46), ("speed", "车速(km/h)", 76), ("n", "区间", 40)]:
+            self.tree.heading(c, text=title)
+            self.tree.column(c, width=w, stretch=c == "#0", minwidth=38, anchor="w" if c == "#0" else "center")
+        sb = ttk.Scrollbar(tree_wrap, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.tree.pack(fill="both", expand=True)
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.show_log())
+        self.tree.bind("<Double-1>", lambda e: self.set_speed())
+        actions = ttk.Frame(side)
+        actions.pack(fill="x", pady=5)
+        button(actions, "设置车速", self.set_speed).pack(side="left")
+        button(actions, "切换新批次", self.new_batch).pack(side="right")
+        self.tabs = ttk.Notebook(body)
+        body.add(self.tabs, weight=1)
+        self.trace_tab = ttk.Frame(self.tabs, padding=7)
+        self.model_tab = ttk.Frame(self.tabs, padding=7)
+        self.encoder_tab = ttk.Frame(self.tabs, padding=7)
+        for tab, title in [(self.trace_tab, "波形与区间截取"), (self.model_tab, "电压–速度–播深拟合"), (self.encoder_tab, "编码器标定曲线")]:
+            self.tabs.add(tab, text=title)
+        self.tabs.bind("<<NotebookTabChanged>>", lambda e: self.tab_changed())
+        ttk.Label(self.trace_tab, textvariable=self.info).pack(fill="x")
+        view = ttk.Frame(self.trace_tab)
+        view.pack(fill="x", pady=(3, 0))
+        button(view, "放大 +", lambda: self.zoom_time(.75)).pack(side="left", padx=(0, 4))
+        button(view, "缩小 −", lambda: self.zoom_time(1 / .75)).pack(side="left", padx=(0, 4))
+        button(view, "重置视图", self.reset_time).pack(side="left", padx=(0, 8))
+        ttk.Label(view, text="操作提示：滚轮缩放时间轴 · 右键拖动平移 · 左键在图上框选区间").pack(side="left")
+        self.fig, self.canvas = self.graph(self.trace_tab)
+        for event, handler in [
+            ("scroll_event", self.scroll_time), ("button_press_event", self.start_time_pan),
+            ("motion_notify_event", self.move_time_pan), ("button_release_event", self.end_time_pan),
+        ]:
+            self.canvas.mpl_connect(event, handler)
+        bar = ttk.Frame(self.trace_tab)
+        bar.pack(fill="x", pady=(3, 5))
+        ttk.Label(bar, text="起点 (s)").pack(side="left")
+        ttk.Entry(bar, textvariable=self.start, width=14).pack(side="left", padx=4)
+        ttk.Label(bar, text="终点 (s)").pack(side="left")
+        ttk.Entry(bar, textvariable=self.end, width=14).pack(side="left", padx=4)
+        button(bar, "添加区间", self.add_current).pack(side="left", padx=3)
+        button(bar, "删除选中区间", self.remove_current).pack(side="left")
+        button(bar, "对比双流预测", self.compare_window).pack(side="left", padx=3)
+        win_wrap = ttk.Frame(self.trace_tab)
+        win_wrap.pack(fill="x")
+        self.windows = ttk.Treeview(win_wrap, columns=("id", "start", "end"), show="headings", height=3, selectmode="browse")
+        for c, title in zip(("id", "start", "end"), ("区间编号", "开始时间 (s)", "结束时间 (s，不含终点)")):
+            self.windows.heading(c, text=title)
+            self.windows.column(c, width=120, anchor="center")
+        wsb = ttk.Scrollbar(win_wrap, command=self.windows.yview)
+        self.windows.configure(yscrollcommand=wsb.set)
+        wsb.pack(side="right", fill="y")
+        self.windows.pack(fill="x", expand=True)
+        model_bar = ttk.Frame(self.model_tab)
+        model_bar.pack(fill="x")
+        ttk.Label(model_bar, text="查看车速 (km/h)：").pack(side="left")
+        self.speed_select = ttk.Combobox(model_bar, textvariable=self.speed, state="readonly", width=9)
+        self.speed_select.pack(side="left", padx=6)
+        self.speed_select.bind("<<ComboboxSelected>>", lambda e: self.plot_models())
+        ttk.Label(self.model_tab, textvariable=self.model_info, wraplength=740, justify="left").pack(fill="x", pady=4)
+        self.mfig, self.mcanvas = self.graph(self.model_tab)
+        bar = ttk.Frame(self.encoder_tab)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="编码器读数 (counts)：").pack(side="left")
+        ttk.Entry(bar, textvariable=self.position, width=17).pack(side="left", padx=5)
+        button(bar, "换算播深", self.lookup).pack(side="left")
+        ttk.Label(bar, textvariable=self.lookup_result).pack(side="left", padx=8)
+        self.efig, self.ecanvas = self.graph(self.encoder_tab)
+        footer = ttk.Frame(self, padding=(12, 7))
+        footer.pack(fill="x")
+        ttk.Label(footer, textvariable=self.status, foreground=GREEN).pack(side="left")
+        self.show_log()
+
+    @staticmethod
+    def graph(parent):
+        fig = Figure(figsize=(6,3),dpi=100,layout="constrained")
+        canvas = FigureCanvasTkAgg(fig,master=parent)
+        canvas.get_tk_widget().pack(fill="both",expand=True)
+        return fig,canvas
+
+    def profile_path(self):
+        token = hashlib.sha256(os.path.normcase(str(self.folder)).encode()).hexdigest()[:20]
+        return Path(os.getenv("LOCALAPPDATA") or Path.home()) / "SeedDepthWorkbench" / (token+".json")
+
+    def begin(self, folder):
+        self.folder = Path(folder).resolve()
+        self.profile = check_profile(default_profile(self.folder))
+        self.saved_logs = {}
+        state = self.profile_path()
+        if state.exists():
+            try:
+                loaded = json.loads(state.read_text(encoding="utf-8"))
+                self.profile = check_profile(loaded["profile"])
+                self.saved_logs = loaded.get("logs", {})
+            except (OSError, TypeError, ValueError, KeyError, SyntaxError) as exc:
+                messagebox.showwarning("批次设置", f"未能恢复上次保存的批次设置，已改用默认设置：{exc}", parent=self)
+        self.batch_label.set(f"当前批次：{self.profile['batch']}")
+        self.signal.set(self.profile["signal"])
+        self.signal_label.set(SIGNAL_LABELS[self.profile["signal"]])
+
+    def save(self):
+        if self.folder is None:
+            return
+        state = self.profile_path()
+        state.parent.mkdir(parents=True, exist_ok=True)
+        for log in self.logs.values():
+            stat = log.path.stat()
+            self.saved_logs[log.path.name] = dict(
+                gear=log.gear, manual_speed=log.manual_speed,
+                intervals=log.intervals, next_id=log.next_id,
+                fingerprint=[stat.st_size, stat.st_mtime_ns],
+            )
+        import tempfile
+        with tempfile.NamedTemporaryFile(dir=state.parent, mode="w", encoding="utf8", delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(dict(profile=self.profile, logs=self.saved_logs), f, ensure_ascii=False, indent=2)
+        try:
+            os.replace(tmp, state)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def close(self):
+        try:
+            self.save()
+        except OSError as exc:
+            if not messagebox.askyesno("保存失败", f"保存当前选段与批次设置时出错：{exc}\n仍要直接关闭窗口吗？", parent=self):
+                return
+        self.destroy()
+
+    def new_batch(self):
+        if self.loading:
+            return
+        self.save()
+        self.logs.clear()
+        self.tree.delete(*self.tree.get_children())
+        self.active = self.folder = self.profile = None
+        self.batch_label.set("未打开批次")
+        self.signal.set(STATUS)
+        self.signal_label.set(SIGNAL_LABELS[STATUS])
+        self.lookup_result.set("")
+        self.tabs.select(self.trace_tab)
+        self.show_log()
+        self.status.set("已清空当前批次，可点击“导入日志”打开新目录。")
+
+    def import_dialog(self):
+        if self.loading:
+            return
+        paths = filedialog.askopenfilenames(
+            title="选择同一批次的日志文件（支持多选）", parent=self,
+            initialdir=self.folder or None,
+            filetypes=[("实验日志", "*.csv *.log *.txt *.tsv"), ("所有文件", "*.*")],
+        )
+        if paths:
+            self.import_files(paths)
+
+    def import_files(self, paths):
+        paths = list(dict.fromkeys(Path(x).resolve() for x in paths))
+        if not paths or self.loading:
+            return
+        folders = {x.parent for x in paths}
+        if len(folders) != 1 or (self.folder is not None and self.folder not in folders):
+            messagebox.showerror("批次目录限制", "同一批次仅支持导入同一文件夹中的日志。如需分析其他文件夹，请先点击左下角“切换新批次”。", parent=self)
+            return
+        if self.folder is None:
+            self.begin(paths[0].parent)
+        paths = [p for p in paths if str(p) not in self.logs]
+        self.loading = True
+        errors = []
+        def step(i):
+            if i == len(paths):
+                self.loading = False
+                if not self.logs:
+                    self.folder = self.profile = None
+                    self.batch_label.set("未打开批次")
+                    self.status.set("未成功导入任何日志文件。")
+                else:
+                    missing = sum(1 for lg in self.logs.values() if lg.speed(self.profile) is None)
+                    if missing:
+                        self.status.set(f"已导入 {len(self.logs)} 份日志，其中 {missing} 份未识别车速，请选中文件后点击“设置车速”。")
+                    else:
+                        self.status.set(f"已导入 {len(self.logs)} 份日志，车速已自动识别。在图上左键拖选范围后点“添加区间”。")
+                    if not self.tree.selection():
+                        self.tree.selection_set(next(iter(self.logs)))
+                if errors:
+                    messagebox.showwarning("部分文件导入失败", "\n".join(errors[:12]) + (f"\n……共 {len(errors)} 份文件导入失败" if len(errors) > 12 else ""), parent=self)
+                return
+            path = paths[i]
+            self.status.set(f"正在解析 ({i+1}/{len(paths)})：{path.name}")
+            try:
+                log = read_log(path, self.profile)
+                saved = self.saved_logs.get(path.name, {})
+                stat = path.stat()
+                if saved.get("fingerprint") == [stat.st_size, stat.st_mtime_ns]:
+                    if saved.get("gear") is not None:
+                        log.gear = saved["gear"]
+                    if "manual_speed" in saved:
+                        log.manual_speed = saved["manual_speed"]
+                    log.intervals = [tuple(w) for w in saved["intervals"]]
+                    log.next_id = saved["next_id"]
+                key = str(path)
+                self.logs[key] = log
+                self.tree.insert("", "end", iid=key, text=path.name, values=self.row_values(log))
+            except (ValueError, UnicodeError, OSError) as exc:
+                errors.append(f"{path.name}：{exc}")
+            self.after(1, step, i + 1)
+        self.after(0, step, 0)
+
+    def row_values(self, log):
+        gear_text = "—" if log.gear is None else f"{log.gear:g}"
+        spd = log.speed(self.profile)
+        if spd is None:
+            speed_text = "待填"
+        elif log.manual_speed is not None:
+            speed_text = f"{spd:g} (手动)"
+        else:
+            speed_text = f"{spd:g}"
+        return (gear_text, speed_text, len(log.intervals))
+
+    def refresh_tree(self):
+        for key, log in self.logs.items():
+            if self.tree.exists(key):
+                self.tree.item(key, values=self.row_values(log))
+
+    def settings(self):
+        if self.loading:
+            return
+        if self.profile is None:
+            messagebox.showinfo("批次标定", "请先导入本批次的日志文件，再调整车速表、编码器标定或报文参数。", parent=self)
+            return
+        Calibration(self)
+
+    def apply_profile(self, p):
+        if any(p[k] != self.profile[k] for k in ("depth_frame", "servo_node", "sensor_status_id", "research_hz")):
+            replaced = {}
+            for key, old in self.logs.items():
+                log = read_log(old.path, p)
+                log.gear, log.manual_speed, log.intervals, log.next_id = old.gear, old.manual_speed, old.intervals, old.next_id
+                replaced[key] = log
+            self.logs = replaced
+        self.profile = p
+        self.batch_label.set(f"当前批次：{p['batch']}")
+        self.lookup_result.set("")
+        self.refresh_tree()
+        self.save()
+        self.show_log()
+        self.tab_changed()
+
+    def set_speed(self):
+        if self.active is None or self.loading:
+            return
+        SpeedDialog(self, self.active)
+
+    def change_signal(self):
+        selected = LABEL_TO_SIGNAL.get(self.signal_label.get(), STATUS)
+        self.signal.set(selected)
+        if self.profile is not None:
+            self.profile["signal"] = selected
+            self.save()
+        self.show_log()
+        self.tab_changed()
+
+    def show_log(self):
+        key = self.tree.selection()
+        self.active = self.logs.get(key[0]) if key else None
+        view_key = (self.active.path, self.signal.get()) if self.active is not None else None
+        previous = (self.time_axes[0].get_xlim() if view_key is not None and
+                    view_key == self.time_key and self.time_home is not None and
+                    self.time_axes[0].get_xlim() != self.time_home else None)
+        self.time_key = view_key
+        self.time_home = self.time_pan = None
+        self.fig.clear()
+        for sel in self.selectors:
+            sel.disconnect_events()
+        self.selectors.clear()
+        self.start.set("")
+        self.end.set("")
+        self.windows.delete(*self.windows.get_children())
+        a,b = self.fig.subplots(2,1,sharex=True)
+        self.time_axes = (a,b)
+        a.set_ylabel("采集电压 (mV)")
+        b.set_ylabel("参考播深 (mm)")
+        b.set_xlabel("日志时间 (s)")
+        for ax in (a,b):
+            ax.grid(axis="both",alpha=.16)
+        log = self.active
+        if log is None:
+            self.info.set("请在左侧选择一份日志文件，或点击右上角“导入日志”开始分析")
+        else:
+            d, source = reference(log, self.profile)
+            signal = self.signal.get()
+            notice = ""
+            try:
+                voltage = log.signal_data(signal)
+            except ValueError as exc:
+                voltage = np.empty((0, 2))
+                notice = str(exc)
+            if not len(voltage):
+                a.text(.5, .5, notice or f"当前日志不包含 {signal} 采样数据", transform=a.transAxes, ha="center")
+            if signal == RESEARCH and len(voltage):
+                rates = " / ".join(map(str, np.unique(log.research["rate_hz"])))
+                notice = f"（{rates} Hz，缺样 {log.research['missing'].sum()} 点）"
+            for ax, arr, color in [(a, voltage, BLUE), (b, d, GREEN)]:
+                if len(arr):
+                    if ax is a and signal == RESEARCH:
+                        for session in np.unique(log.research["session"]):
+                            part = arr[log.research["session"] == session]
+                            ax.plot(*part.T, color=color, lw=.85)
+                    else:
+                        ax.plot(arr[:, 0], arr[:, 1], color=color, lw=.85)
+                for _, lo, hi in log.intervals:
+                    ax.axvspan(lo, hi, color=GREEN, alpha=.14)
+                if len(voltage):
+                    self.selectors.append(SpanSelector(ax, self.select_span, "horizontal", useblit=True,
+                        props=dict(facecolor="#dea22e", alpha=.35), button=1))
+            for n, lo, hi in sorted(log.intervals, key=lambda w: w[1]):
+                self.windows.insert("", "end", iid=str(n), values=(n, f"{lo:.7f}", f"{hi:.7f}"))
+            speed = log.speed(self.profile)
+            if speed is None:
+                speed_desc = f"档位 {log.gear:g}（车速待填）" if log.gear is not None else "未识别速度档（请点“设置车速”）"
+            elif log.manual_speed is not None:
+                speed_desc = f"手动车速 {speed:g} km/h"
+            else:
+                speed_desc = f"档位 {log.gear:g} → {speed:g} km/h"
+            self.info.set(
+                f"{log.path.name}   ｜   {speed_desc}   ｜   "
+                f"参考播深：{source or '待配置编码器标定'}   ｜   "
+                f"{signal} 共 {len(voltage)} 点{notice}"
+                + (f"   ｜   跳过 {log.skipped} 条异常记录" if log.skipped else "")
+            )
+        if log is not None and any(ax.has_data() for ax in self.time_axes):
+            self.time_home = a.get_xlim()
+            if previous is not None:
+                self.set_time_view(*previous)
+        self.canvas.draw_idle()
+
+    def set_time_view(self, left, right):
+        if self.time_home is None:
+            return
+        home_left, home_right = self.time_home
+        if right-left >= home_right-home_left:
+            left,right = self.time_home
+        elif left < home_left:
+            left,right = home_left,home_left+(right-left)
+        elif right > home_right:
+            left,right = home_right-(right-left),home_right
+        self.time_axes[0].set_xlim(left,right)
+        self.canvas.draw_idle()
+
+    def reset_time(self):
+        if self.time_home is not None:
+            self.set_time_view(*self.time_home)
+
+    def zoom_time(self, factor, anchor=None):
+        if self.time_home is None:
+            return
+        left,right = self.time_axes[0].get_xlim()
+        anchor = (left+right)/2 if anchor is None else anchor
+        fraction = min(1,max(0,(anchor-left)/(right-left)))
+        # Keep a usable 20 ms span even when repeatedly zooming into one sample.
+        width = max(min(.02,self.time_home[1]-self.time_home[0]),(right-left)*factor)
+        self.set_time_view(anchor-width*fraction,anchor+width*(1-fraction))
+
+    def scroll_time(self,event):
+        if event.inaxes in self.time_axes and event.xdata is not None and event.step:
+            self.zoom_time(.75**max(-12,min(12,event.step)),event.xdata)
+
+    def start_time_pan(self,event):
+        if (self.time_home is not None and event.button == MouseButton.RIGHT and
+                event.inaxes in self.time_axes and event.x is not None):
+            left,right = event.inaxes.get_xlim()
+            self.time_pan = (event.x,left,right,event.inaxes.bbox.width)
+
+    def move_time_pan(self,event):
+        if self.time_pan is not None and event.x is not None:
+            origin,left,right,pixels = self.time_pan
+            if pixels > 0:
+                shift = (origin-event.x)*(right-left)/pixels
+                self.set_time_view(left+shift,right+shift)
+
+    def end_time_pan(self,event):
+        if event.button == MouseButton.RIGHT:
+            self.time_pan = None
+
+    def select_span(self,a,b):
+        if self.active:
+            lo,hi = self.active.bounds(self.signal.get())
+            a,b = max(a,lo), min(b,hi+0.0000001)
+        self.start.set(f"{a:.7f}")
+        self.end.set(f"{b:.7f}")
+
+    def add_current(self):
+        if self.active is None or self.loading:
+            return
+        try:
+            add_interval(self.active, float(self.start.get()), float(self.end.get()), self.signal.get())
+            self.updated()
+        except ValueError as exc:
+            messagebox.showerror("添加区间失败", str(exc), parent=self)
+
+    def remove_current(self):
+        keys = self.windows.selection()
+        if self.active is not None and keys:
+            self.active.intervals = [w for w in self.active.intervals if w[0] != int(keys[0])]
+            self.updated()
+
+    def updated(self):
+        self.tree.item(str(self.active.path), values=self.row_values(self.active))
+        self.save()
+        self.show_log()
+        self.tab_changed()
+
+    def compare_window(self):
+        if self.active is None or self.loading:
+            return
+        keys = self.windows.selection()
+        windows = [w for w in self.active.intervals if not keys or str(w[0]) == keys[0]]
+        if len(windows) != 1:
+            messagebox.showinfo("对比双流预测", "请先添加区间，并在下方区间列表中选中要对比的区间。", parent=self)
+            return
+        p = self.profile
+        try:
+            primary = segment(self.active, windows[0], p)
+            secondary = comparison_segment(primary, p)
+        except ValueError as exc:
+            messagebox.showinfo("对比双流预测", str(exc), parent=self)
+            return
+        win = tk.Toplevel(self)
+        win.title(f"双流预测对比 — {self.active.path.name}（区间 {windows[0][0]}）")
+        win.transient(self)
+        win.grab_set()
+        win.geometry("860x560")
+        bar = ttk.Frame(win, padding=8)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="换算公式：").pack(side="left")
+        compare_mode = tk.StringVar(value=self.mode.get())
+        mode = ttk.Combobox(bar, values=MODES, textvariable=compare_mode, state="readonly", width=16)
+        mode.pack(side="left", padx=6)
+        ttk.Label(bar, text=f"（选用本批拟合公式时，按 {primary.signal} 流拟合系数并应用于两条流）").pack(side="left")
+        info = tk.StringVar()
+        ttk.Label(win, textvariable=info, wraplength=820, justify="left").pack(anchor="w", padx=10)
+        fig, canvas = self.graph(win)
+        ref_arr, _ = reference(self.active, p)
+        lo, hi = windows[0][1:]
+        ref_in = ref_arr[(ref_arr[:, 0] >= lo) & (ref_arr[:, 0] < hi)] if len(ref_arr) else np.empty((0, 2))
+        def draw():
+            fig.clear()
+            ax = fig.subplots()
+            try:
+                cur_mode = compare_mode.get()
+                unified, groups = (None, {}) if cur_mode == MODES[0] else fit(collect(self.logs.values(), p))
+                fn, formula = choose_model(cur_mode, primary.speed, p, unified, groups)
+                lines = [f"当前公式：d(mm) = {formula}"]
+                if len(ref_in):
+                    ax.plot(ref_in[:, 0], ref_in[:, 1], lw=1.1, ls="--", color="#666666", alpha=.75, label="参考播深")
+                for s, color in [(primary, BLUE), (secondary, GREEN)]:
+                    pred = predict(s, fn)
+                    parts = np.split(np.arange(len(pred)), np.flatnonzero(np.diff(s.research["session"])) + 1) if s.research is not None else [slice(None)]
+                    for i, part in enumerate(parts):
+                        ax.plot(s.time[part], pred[part], lw=1, color=color, label=f"{s.signal} 预测" if i == 0 else None)
+                    n, mean, rmse = prediction_stats(s, pred)
+                    lines.append(f"{s.signal} 流：有效配对 {n} 点  ｜  平均预测播深 {mean:.3f} mm  ｜  均方根误差 RMSE = {rmse:.3f} mm")
+                ax.legend()
+                info.set("\n".join(lines))
+            except (ValueError, ArithmeticError) as exc:
+                info.set(str(exc))
+            ax.set(xlabel="日志时间 (s)", ylabel="播深 (mm)", xlim=windows[0][1:])
+            ax.grid(alpha=.18)
+            canvas.draw_idle()
+        mode.bind("<<ComboboxSelected>>", lambda e: draw())
+        draw()
+
+    def tab_changed(self):
+        tab = self.tabs.select()
+        if tab == str(self.model_tab):
+            self.refresh_models()
+        elif tab == str(self.encoder_tab):
+            self.plot_encoder()
+
+    def refresh_models(self):
+        self.samples = []
+        try:
+            self.samples = collect(self.logs.values(), self.profile)
+        except ValueError as exc:
+            self.model_info.set(str(exc))
+        speeds = sorted({s.speed for s in self.samples})
+        choices = [str(v) for v in speeds]
+        self.speed_select.configure(values=choices)
+        if self.speed.get() not in choices:
+            self.speed.set(choices[0] if choices else "")
+        self.plot_models()
+
+    def plot_models(self):
+        self.mfig.clear()
+        ax = self.mfig.subplots()
+        ax.set_xlabel("区间平均电压 U (mV)")
+        ax.set_ylabel("参考播深 d (mm)")
+        ax.grid(alpha=.18)
+        if self.samples and self.speed.get():
+            speed = float(self.speed.get())
+            uni, groups = fit(self.samples)
+            sub = [s for s in self.samples if s.speed == speed]
+            us = [s.mean_u for s in sub]
+            x = np.linspace(min(us) - 1, max(us) + 1, 120)
+            ax.scatter(us, [s.mean_d for s in sub], color=INK, label="实测区间样本", zorder=3)
+            lines = [f"本批次共纳入 {len(self.samples)} 个有效区间，其中 {speed:g} km/h 共 {len(sub)} 个区间（U 单位 mV，v 单位 km/h，d 单位 mm）："]
+            for name, m, color, style, lack in [
+                ("统一公式", uni, BLUE, "-", "样本不足（需覆盖多个不同车速与不同电压区间）"),
+                ("分车速公式", groups[speed], GREEN, "--", "样本不足（该车速下至少需要 2 个不同电压区间）"),
+            ]:
+                if m is None:
+                    lines.append(f"• {name}：{lack}")
+                else:
+                    ax.plot(x, m(x, speed), color=color, ls=style, label=name, lw=1.8)
+                    lines.append(f"• {name}：d = {m.formula()}")
+            self.model_info.set("\n".join(lines))
+            ax.legend()
+        self.mcanvas.draw_idle()
+
+    def plot_encoder(self):
+        self.efig.clear()
+        ax = self.efig.subplots()
+        ax.set_xlabel("编码器读数 (counts)")
+        ax.set_ylabel("参考播深 (mm)")
+        ax.grid(alpha=.2)
+        if self.profile and self.profile["encoder_points"]:
+            pairs = np.array(self.profile["encoder_points"])
+            a, b = encoder_line(pairs)
+            x = np.linspace(pairs[:, 0].min(), pairs[:, 0].max())
+            ax.plot(x, a * x + b, color=GREEN, label="线性拟合曲线")
+            ax.scatter(*pairs.T, color=BLUE, label="实测标定点", zorder=2)
+            ax.legend()
+        self.ecanvas.draw_idle()
+
+    def lookup(self):
+        try:
+            if not self.profile or number(self.position.get()) is None:
+                raise ValueError("请先导入批次，并输入有效的数字编码器读数。")
+            a, b = encoder_line(self.profile["encoder_points"])
+            x = float(self.position.get())
+            bounds = [p[0] for p in self.profile["encoder_points"]]
+            extra = "（提示：已超出标定点范围，为外推结果）" if not min(bounds) <= x <= max(bounds) else ""
+            self.lookup_result.set(f"对应播深：{a * x + b:.3f} mm {extra}".strip())
+        except ValueError as exc:
+            self.lookup_result.set(str(exc))
+
+    def export_dialog(self):
+        if self.loading:
+            return
+        try:
+            samples = collect(self.logs.values(), self.profile)
+        except ValueError as exc:
+            messagebox.showinfo("无法导出 Excel", str(exc), parent=self)
+            return
+        cur_sig = self.signal.get()
+        alt_sig = other_signal(cur_sig)
+        win = tk.Toplevel(self)
+        win.title("导出 Excel 分析数据")
+        win.transient(self)
+        win.resizable(False, False)
+        win.grab_set()
+        box = ttk.Frame(win, padding=16)
+        box.pack(fill="both", expand=True)
+        ttk.Label(
+            box,
+            text=f"本次将导出 {len(samples)} 个有效区间（当前采样流：{SIGNAL_LABELS[cur_sig]}）。\n工作簿包含“逐点明细”和“区间汇总”两个工作表，可直接导入 Origin 作图。",
+            wraplength=520, justify="left",
+        ).pack(anchor="w", pady=(0, 10))
+
+        group = ttk.LabelFrame(box, text="选择“换算检测播深”的计算公式", padding=(12, 8))
+        group.pack(fill="x", pady=(0, 10))
+        for name in MODES:
+            ttk.Radiobutton(group, text=name, variable=self.mode, value=name).pack(anchor="w", pady=(3, 0))
+            ttk.Label(group, text=f"    {MODE_DESCRIPTIONS[name]}", foreground="#526663",
+                      wraplength=490, justify="left").pack(anchor="w", pady=(0, 4))
+
+        compare = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            box,
+            text=f"同时导出 {SIGNAL_LABELS[alt_sig]} 用于双流对比（沿用相同区间边界与上述公式）",
+            variable=compare,
+        ).pack(anchor="w", pady=(0, 6))
+        ttk.Label(
+            box,
+            text="提示：导出后在 Origin 中可按“日志文件”“区间编号”“采样流”筛选各段数据。",
+            foreground="#526663", wraplength=520, justify="left",
+        ).pack(anchor="w", pady=(0, 10))
+
+        def save_book():
+            path = filedialog.asksaveasfilename(
+                parent=win, title="保存 Excel 分析工作簿", defaultextension=".xlsx",
+                filetypes=[("Excel 工作簿", "*.xlsx")],
+                initialfile=f"播深分析_{'双流对比' if compare.get() else cur_sig}.xlsx",
+            )
+            if path:
+                try:
+                    export(path, samples, self.profile, self.mode.get(), compare=compare.get())
+                except (OSError, ValueError, ArithmeticError, SyntaxError) as exc:
+                    messagebox.showerror("导出失败", str(exc), parent=win)
+                    return
+                if compare.get():
+                    self.status.set(f"已导出 {len(samples)} 个区间的双流对比数据（共 {len(samples) * 2} 条区间记录）→ {Path(path).name}")
+                else:
+                    self.status.set(f"已导出 {len(samples)} 个 {cur_sig} 区间 → {Path(path).name}")
+                win.destroy()
+
+        bar = ttk.Frame(box)
+        bar.pack(fill="x")
+        button(bar, "选择路径并导出…", save_book).pack(side="right")
+        button(bar, "取消", win.destroy).pack(side="right", padx=(0, 8))
+
+
+if __name__ == "__main__":
+    Workbench().mainloop()
+
