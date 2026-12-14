@@ -217,6 +217,7 @@ class Workbench(tk.Tk):
         self.profile = None
         self.loading = False
         self.selectors = []
+        self.pending_spans = []
         self.time_axes = ()
         self.time_home = None
         self.time_pan = None
@@ -255,7 +256,7 @@ class Workbench(tk.Tk):
         body.pack(fill="both", expand=True, padx=10)
         side = ttk.Frame(body, padding=(0, 4, 6, 2))
         body.add(side, weight=0)
-        ttk.Label(side, text="当前批次日志（双击可改车速）").pack(anchor="w", pady=(0, 5))
+        ttk.Label(side, text="当前批次日志（↑/↓ 切换 · 双击改车速）").pack(anchor="w", pady=(0, 5))
         tree_wrap = ttk.Frame(side)
         tree_wrap.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(tree_wrap, columns=("gear", "speed", "n"), selectmode="browse", height=12)
@@ -266,7 +267,7 @@ class Workbench(tk.Tk):
         self.tree.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         self.tree.pack(fill="both", expand=True)
-        self.tree.bind("<<TreeviewSelect>>", lambda e: self.show_log())
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.on_tree_select())
         self.tree.bind("<Double-1>", lambda e: self.set_speed())
         actions = ttk.Frame(side)
         actions.pack(fill="x", pady=5)
@@ -286,7 +287,7 @@ class Workbench(tk.Tk):
         button(view, "放大 +", lambda: self.zoom_time(.75)).pack(side="left", padx=(0, 4))
         button(view, "缩小 −", lambda: self.zoom_time(1 / .75)).pack(side="left", padx=(0, 4))
         button(view, "重置视图", self.reset_time).pack(side="left", padx=(0, 8))
-        ttk.Label(view, text="操作提示：滚轮缩放时间轴 · 右键拖动平移 · 左键在图上框选区间").pack(side="left")
+        ttk.Label(view, text="操作提示：滚轮缩放 · 右键拖动平移 · 左键框选后按 Enter 保存（Esc 取消）· ↑/↓ 切换记录").pack(side="left")
         self.fig, self.canvas = self.graph(self.trace_tab)
         for event, handler in [
             ("scroll_event", self.scroll_time), ("button_press_event", self.start_time_pan),
@@ -296,10 +297,12 @@ class Workbench(tk.Tk):
         bar = ttk.Frame(self.trace_tab)
         bar.pack(fill="x", pady=(3, 5))
         ttk.Label(bar, text="起点 (s)").pack(side="left")
-        ttk.Entry(bar, textvariable=self.start, width=14).pack(side="left", padx=4)
+        self.start_entry = ttk.Entry(bar, textvariable=self.start, width=14)
+        self.start_entry.pack(side="left", padx=4)
         ttk.Label(bar, text="终点 (s)").pack(side="left")
-        ttk.Entry(bar, textvariable=self.end, width=14).pack(side="left", padx=4)
-        button(bar, "添加区间", self.add_current).pack(side="left", padx=3)
+        self.end_entry = ttk.Entry(bar, textvariable=self.end, width=14)
+        self.end_entry.pack(side="left", padx=4)
+        button(bar, "添加区间 (Enter)", self.add_current).pack(side="left", padx=3)
         button(bar, "删除选中区间", self.remove_current).pack(side="left")
         button(bar, "对比双流预测", self.compare_window).pack(side="left", padx=3)
         win_wrap = ttk.Frame(self.trace_tab)
@@ -317,19 +320,21 @@ class Workbench(tk.Tk):
         ttk.Label(model_bar, text="查看车速 (km/h)：").pack(side="left")
         self.speed_select = ttk.Combobox(model_bar, textvariable=self.speed, state="readonly", width=9)
         self.speed_select.pack(side="left", padx=6)
-        self.speed_select.bind("<<ComboboxSelected>>", lambda e: self.plot_models())
+        self.speed_select.bind("<<ComboboxSelected>>", lambda e: self.on_speed_selected())
         ttk.Label(self.model_tab, textvariable=self.model_info, wraplength=740, justify="left").pack(fill="x", pady=4)
         self.mfig, self.mcanvas = self.graph(self.model_tab)
         bar = ttk.Frame(self.encoder_tab)
         bar.pack(fill="x")
         ttk.Label(bar, text="编码器读数 (counts)：").pack(side="left")
-        ttk.Entry(bar, textvariable=self.position, width=17).pack(side="left", padx=5)
+        self.position_entry = ttk.Entry(bar, textvariable=self.position, width=17)
+        self.position_entry.pack(side="left", padx=5)
         button(bar, "换算播深", self.lookup).pack(side="left")
         ttk.Label(bar, textvariable=self.lookup_result).pack(side="left", padx=8)
         self.efig, self.ecanvas = self.graph(self.encoder_tab)
         footer = ttk.Frame(self, padding=(12, 7))
         footer.pack(fill="x")
         ttk.Label(footer, textvariable=self.status, foreground=GREEN).pack(side="left")
+        self._bind_shortcuts()
         self.show_log()
 
     @staticmethod
@@ -439,9 +444,12 @@ class Workbench(tk.Tk):
                     if missing:
                         self.status.set(f"已导入 {len(self.logs)} 份日志，其中 {missing} 份未识别车速，请选中文件后点击“设置车速”。")
                     else:
-                        self.status.set(f"已导入 {len(self.logs)} 份日志，车速已自动识别。在图上左键拖选范围后点“添加区间”。")
+                        self.status.set(f"已导入 {len(self.logs)} 份日志，车速已自动识别。↑/↓ 切换记录，左键框选片段后按 Enter 自动保存。")
                     if not self.tree.selection():
-                        self.tree.selection_set(next(iter(self.logs)))
+                        first = next(iter(self.logs))
+                        self.tree.selection_set(first)
+                        self.tree.focus(first)
+                        self.tree.see(first)
                 if errors:
                     messagebox.showwarning("部分文件导入失败", "\n".join(errors[:12]) + (f"\n……共 {len(errors)} 份文件导入失败" if len(errors) > 12 else ""), parent=self)
                 return
@@ -519,6 +527,94 @@ class Workbench(tk.Tk):
             self.save()
         self.show_log()
         self.tab_changed()
+        self.canvas.get_tk_widget().focus_set()
+
+    def on_speed_selected(self):
+        self.plot_models()
+        self.mcanvas.get_tk_widget().focus_set()
+
+    def _bind_shortcuts(self):
+        for widget in (self, self.tree, self.windows):
+            widget.bind("<Up>", lambda e: self.on_step_log(-1, e))
+            widget.bind("<Down>", lambda e: self.on_step_log(1, e))
+            widget.bind("<Return>", self.on_confirm_key)
+            widget.bind("<KP_Enter>", self.on_confirm_key)
+        for entry in (self.start_entry, self.end_entry):
+            entry.bind("<Return>", self.on_confirm_key)
+            entry.bind("<KP_Enter>", self.on_confirm_key)
+        self.position_entry.bind("<Return>", lambda e: (self.lookup(), "break")[1])
+        self.position_entry.bind("<KP_Enter>", lambda e: (self.lookup(), "break")[1])
+        self.bind("<Escape>", self.on_escape_key)
+
+    def _shortcut_allowed(self, event=None):
+        if self.loading or self.grab_current() is not None:
+            return False
+        widget = getattr(event, "widget", None)
+        if widget is not None:
+            if widget.winfo_toplevel() is not self:
+                return False
+            if widget.winfo_class() == "TCombobox":
+                return False
+        return True
+
+    def on_tree_select(self):
+        key = self.tree.selection()
+        target = self.logs.get(key[0]) if key else None
+        if target is not self.active:
+            self.show_log()
+
+    def step_log(self, delta):
+        items = self.tree.get_children()
+        if not items:
+            return False
+        sel = self.tree.selection()
+        if sel and sel[0] in items:
+            idx = items.index(sel[0])
+            next_idx = max(0, min(len(items) - 1, idx + delta))
+        else:
+            next_idx = 0 if delta >= 0 else len(items) - 1
+        target = items[next_idx]
+        changed = not sel or sel[0] != target
+        self.tree.selection_set(target)
+        self.tree.focus(target)
+        self.tree.see(target)
+        if changed:
+            self.show_log()
+            log = self.logs.get(target)
+            if log is not None:
+                self.status.set(f"当前记录 {next_idx + 1} / {len(items)}：{log.path.name}（已保存 {len(log.intervals)} 个区间）")
+        return changed
+
+    def on_step_log(self, delta, event=None):
+        if not self._shortcut_allowed(event):
+            return None
+        self.step_log(delta)
+        return "break"
+
+    def on_confirm_key(self, event=None):
+        if not self._shortcut_allowed(event):
+            return None
+        if self.tabs.select() != str(self.trace_tab):
+            return None
+        if self.active is None:
+            return "break"
+        start_text = self.start.get().strip()
+        end_text = self.end.get().strip()
+        if start_text and end_text:
+            self.add_current()
+        else:
+            self.status.set("请先在波形图上左键框选截取片段，再按 Enter 自动保存。")
+        return "break"
+
+    def on_escape_key(self, event=None):
+        if not self._shortcut_allowed(event):
+            return None
+        if self.tabs.select() == str(self.trace_tab) and (
+                self.pending_spans or self.start.get().strip() or self.end.get().strip()):
+            self.clear_pending_span(clear_inputs=True)
+            self.status.set("已取消当前框选片段。")
+            return "break"
+        return None
 
     def show_log(self):
         key = self.tree.selection()
@@ -533,6 +629,7 @@ class Workbench(tk.Tk):
         for sel in self.selectors:
             sel.disconnect_events()
         self.selectors.clear()
+        self.pending_spans.clear()
         self.start.set("")
         self.end.set("")
         self.windows.delete(*self.windows.get_children())
@@ -626,6 +723,8 @@ class Workbench(tk.Tk):
             self.zoom_time(.75**max(-12,min(12,event.step)),event.xdata)
 
     def start_time_pan(self,event):
+        if event.inaxes in self.time_axes:
+            self.canvas.get_tk_widget().focus_set()
         if (self.time_home is not None and event.button == MouseButton.RIGHT and
                 event.inaxes in self.time_axes and event.x is not None):
             left,right = event.inaxes.get_xlim()
@@ -642,21 +741,61 @@ class Workbench(tk.Tk):
         if event.button == MouseButton.RIGHT:
             self.time_pan = None
 
-    def select_span(self,a,b):
-        if self.active:
-            lo,hi = self.active.bounds(self.signal.get())
-            a,b = max(a,lo), min(b,hi+0.0000001)
+    def clear_pending_span(self, *, clear_inputs=True):
+        for patch in self.pending_spans:
+            try:
+                patch.remove()
+            except ValueError:
+                pass
+        self.pending_spans.clear()
+        if clear_inputs:
+            self.start.set("")
+            self.end.set("")
+        if self.time_axes:
+            self.canvas.draw_idle()
+
+    def draw_pending_span(self, a, b):
+        self.clear_pending_span(clear_inputs=False)
+        for ax in self.time_axes:
+            self.pending_spans.append(ax.axvspan(a, b, color="#dea22e", alpha=.28))
+        self.canvas.draw_idle()
+
+    def select_span(self, a, b):
+        if self.active is None:
+            return
+        lo, hi = self.active.bounds(self.signal.get())
+        a, b = max(a, lo), min(b, hi + 0.0000001)
+        if b <= a:
+            return
         self.start.set(f"{a:.7f}")
         self.end.set(f"{b:.7f}")
+        self.draw_pending_span(a, b)
+        self.canvas.get_tk_widget().focus_set()
+        self.status.set(f"已框选片段 [{a:.4f}, {b:.4f}] s，按 Enter 自动保存该区间（Esc 取消）。")
 
     def add_current(self):
         if self.active is None or self.loading:
-            return
+            return False
+        start_text = self.start.get().strip()
+        end_text = self.end.get().strip()
+        if not start_text or not end_text:
+            messagebox.showerror("添加区间失败", "请先在波形图上左键框选片段，或输入有效的起点和终点时间（秒）。", parent=self)
+            return False
         try:
-            add_interval(self.active, float(self.start.get()), float(self.end.get()), self.signal.get())
+            start_val, end_val = float(start_text), float(end_text)
+        except ValueError:
+            messagebox.showerror("添加区间失败", "起点和终点必须为有效数字（单位：秒）。", parent=self)
+            return False
+        try:
+            win = add_interval(self.active, start_val, end_val, self.signal.get())
+            name = self.active.path.name
+            count = len(self.active.intervals)
             self.updated()
+            self.status.set(f"已自动保存 {name} 区间 #{win[0]}（[{win[1]:.4f}, {win[2]:.4f}] s，共 {count} 个区间），可用 ↑/↓ 切换记录。")
+            return True
         except ValueError as exc:
             messagebox.showerror("添加区间失败", str(exc), parent=self)
+            return False
 
     def remove_current(self):
         keys = self.windows.selection()

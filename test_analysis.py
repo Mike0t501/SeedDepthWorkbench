@@ -13,7 +13,7 @@ from analysis_core import (DEFAULT_SPEEDS, DIRECT, EXPORT_SCHEMA, MODES, RESEARC
                            add_interval, check_profile, collect, default_profile, detail_columns, encoder_line,
                            export, gear_from_name, read_log, segment, speed_from_name, stream, summary_columns,
                            summary_csv_path)
-from workbench import pair_text, parse_pairs
+from workbench import Workbench, pair_text, parse_pairs
 
 
 class CalibrationTests(unittest.TestCase):
@@ -354,6 +354,119 @@ class MultiFormatAndDirectExportTests(unittest.TestCase):
             export(self.dir / "empty.csv", samples, profile, mode=None, include_detail=False, include_summary=False)
         with self.assertRaisesRegex(ValueError, "不支持的导出文件格式"):
             export(self.dir / "bad.txt", samples, profile, mode=None)
+
+
+class WorkbenchShortcutTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.files = []
+        for idx, name in enumerate(["50-20-25.csv", "50-40-35.csv", "50-60-45.csv"]):
+            p = self.dir / name
+            with p.open("w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["time_s", "u_mean_mv", "current_depth_mm"])
+                for step in range(10):
+                    w.writerow([f"{step * 0.1:.1f}", f"{1000 + idx * 100 + step * 5}", f"{20 + idx * 20}"])
+            self.files.append(p)
+        self.app = Workbench()
+        self.app.geometry("+20000+20000")
+        self.app.profile_path = lambda: self.dir / "workbench_state.json"
+        self.addCleanup(self.app.destroy)
+        self.app.import_files(self.files)
+        while self.app.loading or len(self.app.logs) < len(self.files):
+            self.app.update()
+        self.app.focus_force()
+        self.app.update()
+
+    def test_arrow_keys_switch_records_from_tree_and_canvas_without_skipping(self):
+        names = [p.name for p in self.files]
+        self.assertEqual(self.app.active.path.name, names[0])
+
+        # From Treeview focus: Down moves strictly by 1 record (no double-step).
+        self.app.tree.focus_set()
+        self.app.update()
+        self.app.tree.event_generate("<Down>")
+        self.app.update()
+        self.assertEqual(self.app.active.path.name, names[1])
+
+        # From Matplotlib canvas focus: Down moves to record 3, clamped at end.
+        canvas_w = self.app.canvas.get_tk_widget()
+        canvas_w.focus_set()
+        self.app.update()
+        canvas_w.event_generate("<Down>")
+        self.app.update()
+        self.assertEqual(self.app.active.path.name, names[2])
+
+        canvas_w.event_generate("<Down>")
+        self.app.update()
+        self.assertEqual(self.app.active.path.name, names[2])
+
+        # From interval list focus: Up moves back to record 2, then record 1.
+        self.app.windows.focus_set()
+        self.app.update()
+        self.app.windows.event_generate("<Up>")
+        self.app.update()
+        self.assertEqual(self.app.active.path.name, names[1])
+
+        self.app.start_entry.focus_set()
+        self.app.update()
+        self.app.start_entry.event_generate("<Up>")
+        self.app.update()
+        self.assertEqual(self.app.active.path.name, names[0])
+
+    def test_select_span_and_return_saves_and_escape_cancels(self):
+        # Zero-width click is ignored and does not populate start/end.
+        self.app.select_span(0.3, 0.3)
+        self.assertEqual(self.app.start.get(), "")
+        self.assertEqual(self.app.pending_spans, [])
+
+        # Dragged span highlights both axes and cancels cleanly on Escape.
+        self.app.select_span(0.1, 0.5)
+        self.assertEqual(len(self.app.pending_spans), 2)
+        self.assertNotEqual(self.app.start.get(), "")
+        self.app.canvas.get_tk_widget().event_generate("<Escape>")
+        self.app.update()
+        self.assertEqual(self.app.pending_spans, [])
+        self.assertEqual(self.app.start.get(), "")
+        self.assertEqual(len(self.app.active.intervals), 0)
+
+        # Dragged span saves automatically on Return and persists to disk.
+        self.app.select_span(0.2, 0.6)
+        self.app.canvas.get_tk_widget().event_generate("<Return>")
+        self.app.update()
+        self.assertEqual(len(self.app.active.intervals), 1)
+        self.assertEqual(self.app.pending_spans, [])
+        self.assertEqual(self.app.start.get(), "")
+        self.assertTrue((self.dir / "workbench_state.json").exists())
+        saved = json.loads((self.dir / "workbench_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(saved["logs"][self.files[0].name]["intervals"]), 1)
+
+        # Pressing Return with no span selected does not add anything or fail.
+        self.app.canvas.get_tk_widget().event_generate("<Return>")
+        self.app.update()
+        self.assertEqual(len(self.app.active.intervals), 1)
+
+        # Switch to next record with Down and save with Return from tree focus.
+        self.app.canvas.get_tk_widget().event_generate("<Down>")
+        self.app.update()
+        self.assertEqual(self.app.active.path.name, self.files[1].name)
+        self.app.select_span(0.1, 0.4)
+        self.app.tree.focus_set()
+        self.app.update()
+        self.app.tree.event_generate("<Return>")
+        self.app.update()
+        self.assertEqual(len(self.app.active.intervals), 1)
+
+        # Manual start/end entry edit also saves on Return.
+        self.app.start.set("0.5")
+        self.app.end.set("0.8")
+        self.app.end_entry.focus_set()
+        self.app.update()
+        self.app.end_entry.event_generate("<Return>")
+        self.app.update()
+        self.assertEqual(len(self.app.active.intervals), 2)
 
 
 if __name__ == "__main__":
