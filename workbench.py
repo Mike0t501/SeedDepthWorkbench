@@ -18,7 +18,7 @@ import numpy as np
 from analysis_core import (DEFAULT_SPEEDS, MODES, RESEARCH, RUN_ENCODER, SIGNALS, STATIC_ENCODER, STATUS,
                            add_interval, check_profile, choose_model, collect, comparison_segment,
                            default_profile, encoder_line, export, fit, number, other_signal, predict,
-                           prediction_stats, read_log, reference, segment)
+                           prediction_stats, prepare_export, read_log, reference, segment)
 
 rcParams.update({"font.family": ["Microsoft YaHei", "DejaVu Sans"], "axes.unicode_minus": False})
 GREEN = "#137262"
@@ -30,6 +30,22 @@ MODE_DESCRIPTIONS = {
     MODES[0]: "使用“批次标定 → 已有检测公式”中手动填写的公式（分车速公式优先）",
     MODES[1]: "基于本批次全部有效区间拟合统一公式：d = b + aU + cv + eUv",
     MODES[2]: "按不同车速分别拟合线性公式：d = b + aU",
+}
+EXPORT_FORMAT_OPTIONS = (
+    ("csv", "标准分析 CSV (.csv)",
+     "统一英文标准字段（UTF-8 BOM），推荐用于 AI 滤波选型、Python/SciPy 分析及 Origin 导入，无百万行上限",
+     ".csv", [("CSV 表格", "*.csv")]),
+    ("xlsx", "Excel 工作簿 (.xlsx)",
+     "中文表头与工作表样式，适合人工查阅与 Origin 作图（单表上限 1,048,576 行）",
+     ".xlsx", [("Excel 工作簿", "*.xlsx")]),
+    ("json", "结构化 JSON (.json)",
+     "统一英文标准字段，单文件包含采样率、单位与标定元信息，便于脚本与 AI 直接解析",
+     ".json", [("JSON 数据文件", "*.json")]),
+)
+SUMMARY_HINTS = {
+    "csv": "    勾选后除主文件外，另在同目录生成“*_区间汇总.csv”（仅勾汇总时只输出单个文件）",
+    "xlsx": "    勾选后在工作簿中附加“区间汇总”工作表；不勾选仅生成“逐点明细”工作表",
+    "json": "    勾选后在 JSON 中附加 summary 区间汇总数组",
 }
 
 
@@ -210,6 +226,10 @@ class Workbench(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.status = tk.StringVar(value="请先点击右上角“导入日志”，选择同一实验批次的日志文件。")
         self.mode = tk.StringVar(value=MODES[1])
+        self.export_format = tk.StringVar(value="csv")
+        self.export_with_fit = tk.BooleanVar(value=False)
+        self.export_detail = tk.BooleanVar(value=True)
+        self.export_summary = tk.BooleanVar(value=False)
         self.signal = tk.StringVar(value=STATUS)
         self.signal_label = tk.StringVar(value=SIGNAL_LABELS[STATUS])
         self.start = tk.StringVar()
@@ -229,7 +249,7 @@ class Workbench(tk.Tk):
                                 state="readonly", width=18)
         selector.pack(side="left", padx=4)
         selector.bind("<<ComboboxSelected>>", lambda e: self.change_signal())
-        for label, cmd in [("导出 Excel", self.export_dialog), ("批次标定", self.settings), ("导入日志", self.import_dialog)]:
+        for label, cmd in [("导出数据", self.export_dialog), ("批次标定", self.settings), ("导入日志", self.import_dialog)]:
             button(top, label, cmd).pack(side="right", padx=3)
         body = ttk.Panedwindow(self, orient="horizontal")
         body.pack(fill="both", expand=True, padx=10)
@@ -787,66 +807,134 @@ class Workbench(tk.Tk):
     def export_dialog(self):
         if self.loading:
             return
+        if self.profile is None:
+            messagebox.showinfo("无法导出数据", "请先导入本批次的日志文件并添加至少一个区间。", parent=self)
+            return
         try:
-            samples = collect(self.logs.values(), self.profile)
+            preview = collect(self.logs.values(), self.profile, strict=False)
         except ValueError as exc:
-            messagebox.showinfo("无法导出 Excel", str(exc), parent=self)
+            messagebox.showinfo("无法导出数据", str(exc), parent=self)
             return
         cur_sig = self.signal.get()
         alt_sig = other_signal(cur_sig)
         win = tk.Toplevel(self)
-        win.title("导出 Excel 分析数据")
+        win.title("导出截取数据")
         win.transient(self)
         win.resizable(False, False)
         win.grab_set()
-        box = ttk.Frame(win, padding=16)
+        box = ttk.Frame(win, padding=12)
         box.pack(fill="both", expand=True)
         ttk.Label(
             box,
-            text=f"本次将导出 {len(samples)} 个有效区间（当前采样流：{SIGNAL_LABELS[cur_sig]}）。\n工作簿包含“逐点明细”和“区间汇总”两个工作表，可直接导入 Origin 作图。",
-            wraplength=520, justify="left",
-        ).pack(anchor="w", pady=(0, 10))
+            text=f"本次将导出 {len(preview)} 个有效区间（当前采样流：{SIGNAL_LABELS[cur_sig]}）。",
+            wraplength=580, justify="left",
+        ).pack(anchor="w", pady=(0, 6))
 
-        group = ttk.LabelFrame(box, text="选择“换算检测播深”的计算公式", padding=(12, 8))
-        group.pack(fill="x", pady=(0, 10))
-        for name in MODES:
-            ttk.Radiobutton(group, text=name, variable=self.mode, value=name).pack(anchor="w", pady=(3, 0))
-            ttk.Label(group, text=f"    {MODE_DESCRIPTIONS[name]}", foreground="#526663",
-                      wraplength=490, justify="left").pack(anchor="w", pady=(0, 4))
+        fmt_group = ttk.LabelFrame(box, text="导出文件格式", padding=(10, 5))
+        fmt_group.pack(fill="x", pady=(0, 6))
+        summary_hint = tk.StringVar()
 
+        def sync_format_hint():
+            summary_hint.set(SUMMARY_HINTS[self.export_format.get()])
+
+        for key, title, desc, _, _ in EXPORT_FORMAT_OPTIONS:
+            ttk.Radiobutton(
+                fmt_group, text=title, variable=self.export_format, value=key, command=sync_format_hint,
+            ).pack(anchor="w", pady=(1, 0))
+            ttk.Label(fmt_group, text=f"    {desc}", foreground="#526663",
+                      wraplength=560, justify="left").pack(anchor="w", pady=(0, 2))
+
+        content_group = ttk.LabelFrame(box, text="导出内容", padding=(10, 5))
+        content_group.pack(fill="x", pady=(0, 6))
+        table_row = ttk.Frame(content_group)
+        table_row.pack(fill="x", pady=(0, 1))
+        ttk.Checkbutton(table_row, text="导出逐点明细（默认）", variable=self.export_detail).pack(side="left")
+        ttk.Checkbutton(table_row, text="同时导出区间汇总", variable=self.export_summary).pack(side="left", padx=(18, 0))
+        ttk.Label(content_group, textvariable=summary_hint, foreground="#526663",
+                  wraplength=560, justify="left").pack(anchor="w", pady=(0, 2))
         compare = tk.BooleanVar(value=False)
         ttk.Checkbutton(
-            box,
-            text=f"同时导出 {SIGNAL_LABELS[alt_sig]} 用于双流对比（沿用相同区间边界与上述公式）",
+            content_group,
+            text=f"同时导出 {SIGNAL_LABELS[alt_sig]} 用于双流对比（沿用相同区间边界）",
             variable=compare,
-        ).pack(anchor="w", pady=(0, 6))
-        ttk.Label(
-            box,
-            text="提示：导出后在 Origin 中可按“日志文件”“区间编号”“采样流”筛选各段数据。",
-            foreground="#526663", wraplength=520, justify="left",
-        ).pack(anchor="w", pady=(0, 10))
+        ).pack(anchor="w", pady=(1, 0))
+        sync_format_hint()
 
-        def save_book():
+        fit_group = ttk.LabelFrame(box, text="拟合与换算算法（可选）", padding=(10, 5))
+        fit_group.pack(fill="x", pady=(0, 8))
+        mode_buttons = []
+        mode_labels = []
+
+        def sync_fit_state():
+            enabled = self.export_with_fit.get()
+            state = "normal" if enabled else "disabled"
+            fg = "#526663" if enabled else "#9aa8a6"
+            for rb in mode_buttons:
+                rb.configure(state=state)
+            for lbl in mode_labels:
+                lbl.configure(foreground=fg)
+
+        ttk.Checkbutton(
+            fit_group,
+            text="附加拟合/换算算法（不勾选则直接导出实测数据，不添加公式和预测列）",
+            variable=self.export_with_fit,
+            command=sync_fit_state,
+        ).pack(anchor="w", pady=(0, 3))
+        for name in MODES:
+            rb = ttk.Radiobutton(fit_group, text=name, variable=self.mode, value=name)
+            rb.pack(anchor="w", padx=(16, 0), pady=(1, 0))
+            lbl = ttk.Label(fit_group, text=f"    {MODE_DESCRIPTIONS[name]}", foreground="#526663",
+                            wraplength=540, justify="left")
+            lbl.pack(anchor="w", padx=(16, 0), pady=(0, 2))
+            mode_buttons.append(rb)
+            mode_labels.append(lbl)
+        sync_fit_state()
+
+        def save_export():
+            fmt = self.export_format.get()
+            with_fit = self.export_with_fit.get()
+            inc_detail = self.export_detail.get()
+            inc_summary = self.export_summary.get()
+            want_compare = compare.get()
+            mode = self.mode.get() if with_fit else None
+            try:
+                export_samples = collect(self.logs.values(), self.profile, strict=with_fit)
+                prepare_export(
+                    export_samples, self.profile, mode=mode, compare=want_compare,
+                    include_detail=inc_detail, include_summary=inc_summary, fmt=fmt,
+                )
+            except (ValueError, ArithmeticError, SyntaxError) as exc:
+                messagebox.showerror("无法导出", str(exc), parent=win)
+                return
+            _, label, _, ext, filetypes = next(item for item in EXPORT_FORMAT_OPTIONS if item[0] == fmt)
+            prefix = "播深分析" if with_fit else "播深数据"
+            stream_tag = ("双流对比" if with_fit else "双流") if want_compare else cur_sig
             path = filedialog.asksaveasfilename(
-                parent=win, title="保存 Excel 分析工作簿", defaultextension=".xlsx",
-                filetypes=[("Excel 工作簿", "*.xlsx")],
-                initialfile=f"播深分析_{'双流对比' if compare.get() else cur_sig}.xlsx",
+                parent=win, title=f"保存{label}", defaultextension=ext,
+                filetypes=filetypes,
+                initialfile=f"{prefix}_{stream_tag}{ext}",
             )
-            if path:
-                try:
-                    export(path, samples, self.profile, self.mode.get(), compare=compare.get())
-                except (OSError, ValueError, ArithmeticError, SyntaxError) as exc:
-                    messagebox.showerror("导出失败", str(exc), parent=win)
-                    return
-                if compare.get():
-                    self.status.set(f"已导出 {len(samples)} 个区间的双流对比数据（共 {len(samples) * 2} 条区间记录）→ {Path(path).name}")
-                else:
-                    self.status.set(f"已导出 {len(samples)} 个 {cur_sig} 区间 → {Path(path).name}")
-                win.destroy()
+            if not path:
+                return
+            try:
+                written = export(
+                    path, export_samples, self.profile, mode=mode, compare=want_compare,
+                    include_detail=inc_detail, include_summary=inc_summary, fmt=fmt,
+                )
+            except (OSError, ValueError, ArithmeticError, SyntaxError) as exc:
+                messagebox.showerror("导出失败", str(exc), parent=win)
+                return
+            names = " + ".join(p.name for p in written)
+            kind = mode if with_fit else "纯数据"
+            if want_compare:
+                self.status.set(f"已导出 {len(export_samples)} 个区间的双流{kind}（共 {len(export_samples) * 2} 条区间记录）→ {names}")
+            else:
+                self.status.set(f"已导出 {len(export_samples)} 个 {cur_sig} 区间（{kind}）→ {names}")
+            win.destroy()
 
         bar = ttk.Frame(box)
         bar.pack(fill="x")
-        button(bar, "选择路径并导出…", save_book).pack(side="right")
+        button(bar, "选择路径并导出…", save_export).pack(side="right")
         button(bar, "取消", win.destroy).pack(side="right", padx=(0, 8))
 
 
